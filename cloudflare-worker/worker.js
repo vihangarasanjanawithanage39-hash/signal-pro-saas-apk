@@ -5,9 +5,9 @@
  * Features:
  *  1. Geo-Unblock Market Proxy: Binance Futures -> Binance Spot -> Bybit v5 -> OKX v5
  *     (normalized into identical Binance JSON schema so USA/UK users never hit 451 blocks)
- *  2. 24/7 Edge Cron Scanner: Runs the Signal Pro multi-timeframe engine on Cloudflare's
- *     global edge even when phones/laptops are off, sending deduplicated READY/WAIT
- *     alerts to your Telegram VIP channel and logging them to Supabase `cloud_signals`.
+ *  2. 24/7 Edge Cron Scanner (40-Coin Smart Batch Rotation): Scans 40 top USDT pairs
+ *     in 4 rotating batches of 10 every 5 minutes (full 40-coin cycle every 20 mins)
+ *     while staying safely under Cloudflare Free Plan's 50-subrequest limit.
  *  3. Admin On-Demand Scan Endpoint: POST /api/scan-now (x-admin-secret header).
  */
 
@@ -33,50 +33,67 @@ function toOkxInst(sym) {
   return `${base}-USDT-SWAP`;
 }
 
-async function fetchKlinesNormalized(symbol, interval, limit = 300, endTime = null) {
+async function fetchKlinesNormalized(symbol, interval, limit = 300, endTime = null, preferred = null) {
   const qs = `symbol=${encodeURIComponent(symbol)}&interval=${encodeURIComponent(interval)}&limit=${limit}${endTime ? '&endTime=' + endTime : ''}`;
-  // 1) Binance Futures & Spot
-  for (const base of ['https://fapi.binance.com/fapi/v1/klines', 'https://api.binance.com/api/v3/klines']) {
+
+  const tryBinance = async () => {
+    for (const base of ['https://fapi.binance.com/fapi/v1/klines', 'https://api.binance.com/api/v3/klines']) {
+      try {
+        const r = await fetch(`${base}?${qs}`, { cf: { cacheTtl: 10 } });
+        if (r.ok) {
+          const j = await r.json();
+          if (Array.isArray(j) && j.length > 20) return { source: 'binance', data: j };
+        }
+      } catch (e) {}
+    }
+    return null;
+  };
+
+  const tryBybit = async () => {
     try {
-      const r = await fetch(`${base}?${qs}`, { cf: { cacheTtl: 10 } });
+      const biv = BYBIT_IV[interval] || '60';
+      const bu = `https://api.bybit.com/v5/market/kline?category=linear&symbol=${encodeURIComponent(symbol)}&interval=${biv}&limit=${Math.min(limit, 1000)}${endTime ? '&end=' + endTime : ''}`;
+      const r = await fetch(bu);
       if (r.ok) {
         const j = await r.json();
-        if (Array.isArray(j) && j.length > 20) return { source: 'binance', data: j };
+        const list = j && j.result && j.result.list;
+        if (Array.isArray(list) && list.length > 20) {
+          const norm = list.slice().reverse().map(k => [
+            +k[0], k[1], k[2], k[3], k[4], k[5], +k[0] + 60000, k[6] || '0', 0, '0', '0', '0'
+          ]);
+          return { source: 'bybit', data: norm };
+        }
       }
     } catch (e) {}
+    return null;
+  };
+
+  const tryOkx = async () => {
+    try {
+      const oiv = OKX_IV[interval] || '1H';
+      const ou = `https://www.okx.com/api/v5/market/candles?instId=${encodeURIComponent(toOkxInst(symbol))}&bar=${oiv}&limit=${Math.min(limit, 300)}${endTime ? '&after=' + endTime : ''}`;
+      const r = await fetch(ou);
+      if (r.ok) {
+        const j = await r.json();
+        if (Array.isArray(j.data) && j.data.length > 20) {
+          const norm = j.data.slice().reverse().map(k => [
+            +k[0], k[1], k[2], k[3], k[4], k[5], +k[0] + 60000, k[7] || '0', 0, '0', '0', '0'
+          ]);
+          return { source: 'okx', data: norm };
+        }
+      }
+    } catch (e) {}
+    return null;
+  };
+
+  const order = preferred === 'bybit' ? [tryBybit, tryOkx, tryBinance]
+              : preferred === 'okx'   ? [tryOkx, tryBybit, tryBinance]
+              : [tryBinance, tryBybit, tryOkx];
+
+  for (const fn of order) {
+    const res = await fn();
+    if (res) return res;
   }
-  // 2) Bybit v5 Linear Perpetual Fallback (zero USA/EU Cloudflare 451 issues)
-  try {
-    const biv = BYBIT_IV[interval] || '60';
-    const bu = `https://api.bybit.com/v5/market/kline?category=linear&symbol=${encodeURIComponent(symbol)}&interval=${biv}&limit=${Math.min(limit, 1000)}${endTime ? '&end=' + endTime : ''}`;
-    const r = await fetch(bu);
-    if (r.ok) {
-      const j = await r.json();
-      const list = j && j.result && j.result.list;
-      if (Array.isArray(list) && list.length > 20) {
-        // Bybit returns newest-first [startTime, open, high, low, close, volume, turnover]
-        const norm = list.slice().reverse().map(k => [
-          +k[0], k[1], k[2], k[3], k[4], k[5], +k[0] + 60000, k[6] || '0', 0, '0', '0', '0'
-        ]);
-        return { source: 'bybit', data: norm };
-      }
-    }
-  } catch (e) {}
-  // 3) OKX v5 Swap Fallback
-  try {
-    const oiv = OKX_IV[interval] || '1H';
-    const ou = `https://www.okx.com/api/v5/market/candles?instId=${encodeURIComponent(toOkxInst(symbol))}&bar=${oiv}&limit=${Math.min(limit, 300)}${endTime ? '&after=' + endTime : ''}`;
-    const r = await fetch(ou);
-    if (r.ok) {
-      const j = await r.json();
-      if (Array.isArray(j.data) && j.data.length > 20) {
-        const norm = j.data.slice().reverse().map(k => [
-          +k[0], k[1], k[2], k[3], k[4], k[5], +k[0] + 60000, k[7] || '0', 0, '0', '0', '0'
-        ]);
-        return { source: 'okx', data: norm };
-      }
-    }
-  } catch (e) {}
   throw new Error('All exchanges unavailable for ' + symbol);
 }
 
@@ -87,7 +104,6 @@ async function fetchTicker24hNormalized() {
       if (r.ok) { const j = await r.json(); if (Array.isArray(j) && j.length) return j; }
     } catch (e) {}
   }
-  // Bybit v5 fallback
   const r = await fetch('https://api.bybit.com/v5/market/tickers?category=linear');
   const j = await r.json();
   const list = (j && j.result && j.result.list) || [];
@@ -244,12 +260,48 @@ function buildCloudPlan(a, mtfScores, fundingPct) {
   return { dir, status, entry, sl, tp1, tp2, lev, score: sc, bad };
 }
 
-/* ---------- 24/7 Edge Cron Scanner ---------- */
+/* ---------- 24/7 Edge Cron Scanner (40 Coins Rotating Batches) ---------- */
+const DEFAULT_40_PAIRS = [
+  'BTCUSDT','ETHUSDT','SOLUSDT','BNBUSDT','XRPUSDT','DOGEUSDT','1000PEPEUSDT','ADAUSDT','SUIUSDT','AVAXUSDT',
+  'LINKUSDT','WIFUSDT','TONUSDT','TRXUSDT','DOTUSDT','LTCUSDT','BCHUSDT','NEARUSDT','APTUSDT','OPUSDT',
+  'ARBUSDT','INJUSDT','TIAUSDT','SEIUSDT','AAVEUSDT','UNIUSDT','FILUSDT','ATOMUSDT','ETCUSDT','HBARUSDT',
+  'XLMUSDT','ALGOUSDT','VETUSDT','ICPUSDT','RENDERUSDT','FETUSDT','WLDUSDT','ONDOUSDT','ENAUSDT','TAOUSDT'
+];
+
 async function runCloudScan(env) {
   const tf = env.SCAN_TIMEFRAME || '1h';
-  const defaultPairs = ['BTCUSDT','ETHUSDT','SOLUSDT','BNBUSDT','XRPUSDT','DOGEUSDT','1000PEPEUSDT','ADAUSDT','SUIUSDT','AVAXUSDT','LINKUSDT','WIFUSDT'];
-  const pairs = (env.SCAN_PAIRS ? env.SCAN_PAIRS.split(/[,\s]+/).filter(Boolean) : defaultPairs).slice(0, 15);
-  const fundingArr = await fetchFundingNormalized().catch(() => []);
+  const allPairs = env.SCAN_PAIRS
+    ? env.SCAN_PAIRS.split(/[,\s]+/).map(s => s.trim().toUpperCase()).filter(Boolean)
+    : DEFAULT_40_PAIRS;
+
+  // Smart Batch Rotation: 10 coins per 5-min run -> all 40 coins covered every 20 mins
+  const batchSize = 10;
+  const totalBatches = Math.max(1, Math.ceil(allPairs.length / batchSize));
+  const batchIndex = Math.floor(Date.now() / 300000) % totalBatches;
+  const pairs = allPairs.slice(batchIndex * batchSize, (batchIndex + 1) * batchSize);
+
+  // Detect fastest non-blocked exchange once to save subrequests
+  let preferred = null;
+  let fundingArr = [];
+  try {
+    const fr = await fetch('https://fapi.binance.com/fapi/v1/premiumIndex', { cf: { cacheTtl: 20 } });
+    if (fr.ok) {
+      fundingArr = await fr.json();
+      preferred = 'binance';
+    }
+  } catch (e) {}
+  if (!preferred) {
+    try {
+      const br = await fetch('https://api.bybit.com/v5/market/tickers?category=linear');
+      if (br.ok) {
+        const bj = await br.json();
+        const list = (bj && bj.result && bj.result.list) || [];
+        fundingArr = list.map(x => ({ symbol: x.symbol, lastFundingRate: x.fundingRate || '0' }));
+        preferred = 'bybit';
+      }
+    } catch (e) {}
+  }
+
   const fundMap = {};
   if (Array.isArray(fundingArr)) fundingArr.forEach(x => { fundMap[x.symbol] = +(x.lastFundingRate || 0) * 100; });
 
@@ -257,10 +309,11 @@ async function runCloudScan(env) {
   for (const sym of pairs) {
     try {
       const [k15, k1, k4] = await Promise.all([
-        fetchKlinesNormalized(sym, '15m', 250),
-        fetchKlinesNormalized(sym, '1h', 250),
-        fetchKlinesNormalized(sym, '4h', 250)
+        fetchKlinesNormalized(sym, '15m', 250, null, preferred),
+        fetchKlinesNormalized(sym, '1h', 250, null, preferred),
+        fetchKlinesNormalized(sym, '4h', 250, null, preferred)
       ]);
+      if (k1 && k1.source) preferred = k1.source;
       const a15 = analyzeCandles(k15.data), a1 = analyzeCandles(k1.data), a4 = analyzeCandles(k4.data);
       const target = tf === '15m' ? a15 : tf === '4h' ? a4 : a1;
       const p = buildCloudPlan(target, [a15.score, a1.score, a4.score], fundMap[sym] ?? null);
@@ -308,7 +361,17 @@ async function runCloudScan(env) {
     }).catch(() => {});
   }
 
-  return { ok: true, scanned: pairs.length, found: hits.length, sent, signals: hits, at: new Date().toISOString() };
+  return {
+    ok: true,
+    batch: `${batchIndex + 1}/${totalBatches}`,
+    totalCoins: allPairs.length,
+    scanned: pairs.length,
+    scannedPairs: pairs,
+    found: hits.length,
+    sent,
+    signals: hits,
+    at: new Date().toISOString()
+  };
 }
 
 export default {
