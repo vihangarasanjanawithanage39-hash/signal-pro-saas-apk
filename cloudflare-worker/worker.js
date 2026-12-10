@@ -357,8 +357,15 @@ export default {
         return jsonRes([]);
       }
       if (p === '/api/scan-now' && request.method === 'POST') {
-        const sec = request.headers.get('x-admin-secret') || '';
-        if (!env.ADMIN_SECRET || sec !== env.ADMIN_SECRET) return jsonRes({ ok: false, error: 'Unauthorized: invalid ADMIN_SECRET' }, 401);
+        const sec = (request.headers.get('x-admin-secret') || '').trim();
+        const expected = (env.ADMIN_SECRET || '').trim();
+        if (!expected || sec !== expected) {
+          return jsonRes({
+            ok: false,
+            error: 'Unauthorized: invalid ADMIN_SECRET',
+            debug: { sentLength: sec.length, expectedLength: expected.length }
+          }, 401);
+        }
         return jsonRes(await runCloudScan(env));
       }
       return jsonRes({ ok: false, error: 'Endpoint not found' }, 404);
