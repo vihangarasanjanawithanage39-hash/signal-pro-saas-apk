@@ -8,7 +8,8 @@
  *  2. 24/7 Edge Cron Scanner (40-Coin Smart Batch Rotation): Scans 40 top USDT pairs
  *     in 4 rotating batches of 10 every 5 minutes (full 40-coin cycle every 20 mins)
  *     while staying safely under Cloudflare Free Plan's 50-subrequest limit.
- *  3. Admin On-Demand Scan Endpoint: POST /api/scan-now (x-admin-secret header).
+ *  3. Sends BOTH READY and WAIT setups directly to Telegram & Supabase.
+ *  4. Admin On-Demand Scan Endpoint: POST /api/scan-now (x-admin-secret header).
  */
 
 const CORS = {
@@ -317,7 +318,8 @@ async function runCloudScan(env) {
       const a15 = analyzeCandles(k15.data), a1 = analyzeCandles(k1.data), a4 = analyzeCandles(k4.data);
       const target = tf === '15m' ? a15 : tf === '4h' ? a4 : a1;
       const p = buildCloudPlan(target, [a15.score, a1.score, a4.score], fundMap[sym] ?? null);
-      if (p && (p.status === 'READY' || (env.NOTIFY_WAIT === 'true' && p.status === 'WAIT'))) {
+      // Always include BOTH READY and WAIT setups
+      if (p && (p.status === 'READY' || p.status === 'WAIT')) {
         const dedupKey = `sig:${sym}:${tf}:${p.dir}:${p.status}`;
         let already = false;
         if (env.SIGNALS_KV) already = !!(await env.SIGNALS_KV.get(dedupKey));
@@ -335,7 +337,8 @@ async function runCloudScan(env) {
     const brand = env.BRAND_NAME || 'SIGNAL PRO';
     for (const h of hits.slice(0, 5)) {
       const em = h.direction === 'Long' ? '🟢' : '🔴';
-      const text = `${em} ${h.symbol} — ${h.direction.toUpperCase()} (${h.timeframe}) [${h.status}]\n\n` +
+      const stIcon = h.status === 'WAIT' ? '⏳ WAIT' : '✅ READY';
+      const text = `${em} ${h.symbol} — ${h.direction.toUpperCase()} (${h.timeframe}) [${stIcon}]\n\n` +
         `📍 Entry: ${fmtP(h.entry)}\n🛑 Stop Loss: ${fmtP(h.sl)}\n🎯 TP1: ${fmtP(h.tp1)}\n🎯 TP2: ${fmtP(h.tp2)}\n` +
         `⚙️ Max Lev: ≤${h.lev}x (Isolated)\n📊 Score: ${h.score > 0 ? '+' : ''}${h.score}\n\n` +
         `⚠️ Educational analysis, not financial advice. Always use a Stop Loss.\n— ${brand} 24/7 Cloud`;
@@ -363,6 +366,7 @@ async function runCloudScan(env) {
 
   return {
     ok: true,
+    waitEnabled: true,
     batch: `${batchIndex + 1}/${totalBatches}`,
     totalCoins: allPairs.length,
     scanned: pairs.length,
@@ -382,7 +386,7 @@ export default {
 
     try {
       if (p === '/health') {
-        return jsonRes({ ok: true, service: 'Signal Pro SaaS Edge Proxy & 24/7 Scanner', time: new Date().toISOString(), telegramConfigured: !!(env.TELEGRAM_BOT_TOKEN && env.TELEGRAM_CHAT_ID), supabaseConfigured: !!(env.SUPABASE_URL && env.SUPABASE_SERVICE_ROLE_KEY) });
+        return jsonRes({ ok: true, waitEnabled: true, service: 'Signal Pro SaaS Edge Proxy & 24/7 Scanner (40 Coins · READY+WAIT)', time: new Date().toISOString(), telegramConfigured: !!(env.TELEGRAM_BOT_TOKEN && env.TELEGRAM_CHAT_ID), supabaseConfigured: !!(env.SUPABASE_URL && env.SUPABASE_SERVICE_ROLE_KEY) });
       }
       if (p === '/api/klines') {
         const sym = (url.searchParams.get('symbol') || 'BTCUSDT').toUpperCase();
